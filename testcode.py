@@ -80,7 +80,8 @@ URL_RX = re.compile(r"https?://[^\s\"'<>)\\]+")
 API_SIGNAL = re.compile(r"(?i)x-api-key|api[-_]?key|apikey|subscription[-_]key|x-functions-key")
 ALLOW_SIGNAL = re.compile(r"(?i)allow[-_ ]?list|whitelist|x-forwarded-for|getRemoteAddr|CamelHttpRemoteAddr|remote[_-]?addr|ipRange|cidr")
 ADDRESS_KEY = re.compile(r"(address|url|uri|host|server|endpoint|jdbc)", re.I)
-ALIAS_KEY = re.compile(r"(credentialname|alias|destination)", re.I)
+ALIAS_KEY = re.compile(r"(credentialname|alias|destination|locationid)", re.I)
+QUERY_LIKE = re.compile(r"^[\w.\-\[\]]+=[^&]*(?:&[\w.\-\[\]]+=[^&]*)*$")
 HOSTLIKE = re.compile(r"^[\w.\-]+\.[a-z]{2,}(:\d+)?(/|$)", re.I)
 
 ENV_TOKENS = {
@@ -224,6 +225,30 @@ class Scanner:
         if envs:
             self.refs.append((root, envs, file, line, ctx, f"{key} = {val[:80]}"))
 
+    def scan_query(self, file, line, ctx, text):
+        """Detect credentials passed as key=value&key=value (HTTP Query field, CamelHttpQuery, URL query)."""
+        t = (text or "").strip().lstrip("?").replace("&amp;", "&")
+        if "=" not in t or not QUERY_LIKE.match(t):
+            return False
+        pairs = [x.partition("=") for x in t.split("&")]
+        user = next((v for k, _, v in pairs if re.fullmatch(r"(?i)user[_\-]?(id|name)?|login|uid", k)), "")
+        found = False
+        for k, _, v in pairs:
+            if re.search(SECRET_WORDS, k, re.I) and not SAFE_SUFFIX.search(k):
+                c = self.classify(v)
+                if c == "empty":
+                    continue
+                found = True
+                ev = (f"user={user} " if user else "") + f"{k}=" + (self.mask(v) if c == "hardcoded" else v.strip()[:60])
+                if c == "hardcoded":
+                    self.add("CRITICAL", "CREDENTIALS_IN_QUERY_STRING", file, line, ctx, ev,
+                             "Credentials in the query string leak via proxy/access logs, CPI traces and monitoring. " + REMEDY +
+                             " Send via Authorization header (credential alias / OAuth2) or request body from Secure Store.")
+                else:
+                    self.add("MEDIUM", "QUERY_STRING_SECRET_FROM_PARAM", file, line, ctx, ev,
+                             "Secret still travels in the URL query. Move to Authorization header or request body.")
+        return found
+
     # ---------- generic text scan ----------
     def scan_text(self, name, text, ext, root):
         sig = self.signals.setdefault(root, {"apikey": False, "allowlist": False})
@@ -239,7 +264,7 @@ class Scanner:
                 if self.classify(m.group(1)) == "hardcoded":
                     self.add("CRITICAL", "URL_EMBEDDED_CREDENTIALS", name, i, "",
                              re.sub(r":[^:@/]+@", ":****@", m.group(0)), "Credentials in URL. " + REMEDY)
-            for m in QUERY_SECRET.finditer(line):
+            for m in (QUERY_SECRET.finditer(line) if ext != ".iflw" else []):
                 if self.classify(m.group(2)) == "hardcoded":
                     self.add("CRITICAL", "API_KEY_IN_URL", name, i, "", f"{m.group(1)}={self.mask(m.group(2))}",
                              "Secret in query string (also lands in logs/proxies). " + REMEDY)
@@ -265,6 +290,8 @@ class Scanner:
                         self.add(sev, rule, name, i, "script", line.strip()[:100], fix)
                 for m in URL_RX.finditer(line):
                     self.note_env(root, name, i, "script", "url", m.group(0))
+                for m in re.finditer(r"[\"']([\w.\-]+=[^&\"'\s]*(?:&[\w.\-]+=[^&\"'\s]*)*)[\"']", line):
+                    self.scan_query(name, i, "script", m.group(1))
             else:
                 if line.strip().startswith(("#", "//", "!")):
                     continue
@@ -276,6 +303,7 @@ class Scanner:
                     k, v = kv.groups()
                     if ALIAS_KEY.search(k):
                         self.note_env(root, name, i, "properties", k, v, alias=True)
+                    self.scan_query(name, i, "properties", v)
                 for m in URL_RX.finditer(line):
                     self.note_env(root, name, i, "properties", "url", m.group(0))
 
@@ -307,10 +335,16 @@ class Scanner:
             val = v or ""
             if re.search(SECRET_WORDS, k, re.I) and not SAFE_SUFFIX.search(k):
                 self.judge_value(True, name, 0, ctx, k, val)
+            if "<row>" not in val:
+                qpart = val.split("?", 1)[1] if ("://" in val and "?" in val) else val
+                if self.scan_query(name, 0, ctx, qpart):
+                    groups[id(owner)][1]["__query_secret"] = "1"
             if "<row>" in val:
                 for row in re.findall(r"<row>(.*?)</row>", val, re.S):
                     cell = lambda cid: (re.search(r"<cell id='%s'>(.*?)</cell>" % cid, row, re.S) or [None, ""])[1]
                     n, cv, typ = cell("Name"), cell("Value"), cell("Type")
+                    if typ.lower() == "constant":
+                        self.scan_query(name, 0, ctx + " (content modifier)", cv)
                     if typ.lower() == "constant" and re.search(SECRET_WORDS + "|authorization", n, re.I):
                         self.judge_value(False, name, 0, ctx + " (content modifier)", n, cv)
             if ADDRESS_KEY.search(k) and not re.search(r"(namespace|schema)", k, re.I) and \
@@ -458,6 +492,8 @@ class Scanner:
                 tier, note = "3*", "certificate/propagation based; confirm policy accepts as Tier 3"
             elif a == "basic":
                 tier = "1~"
+            elif a in ("none", "") and p.get("__query_secret"):
+                tier, note = "1~", "credentials passed in query string (shared secret, no real auth config)"
             elif a in ("none", "") and has_key:
                 tier = "2" if has_allow else "1"
                 note = "API key signal found in package" + ("; allowlist signal found" if has_allow else "")
@@ -482,7 +518,7 @@ class Scanner:
                 self.add("LOW", "API_TIER_2_API_KEY_ALLOWLIST", file, 0, ctx, ev + " | " + note,
                          "Tier 2 subject to security assessment. Document it and prioritise migration to OAuth.")
             elif tier == "1~":
-                self.add("MEDIUM", "API_BASIC_AUTH", file, 0, ctx, ev,
+                self.add("MEDIUM", "API_BASIC_AUTH", file, 0, ctx, ev + (" | " + note if note else ""),
                          "Basic auth = shared secret (Tier 1 equivalent). Migrate to OAuth where target supports it.")
             elif tier == "?":
                 self.add("LOW", "API_TIER_UNDETERMINED", file, 0, ctx, ev + " | " + note,
