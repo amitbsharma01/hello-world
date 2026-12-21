@@ -18,11 +18,14 @@ policy.json (optional, for check 4):
   {"approved_pipelines": [{"name": "piper-lib-os", "min_version": "1.380.0"}]}
 
 Reads zips in memory only (nested zips to depth 3). Secrets masked unless --show-secrets.
+Extra: --html r.html --sarif r.sarif --min-severity MEDIUM --ignore-rules R1,R2
+       --write-baseline base.json (accept current findings) / --baseline base.json (hide them)
+Also scans extracted iFlow folders and loose files (.iflw, .groovy, parameters.prop).
 Exit code 2 if any finding >= --fail-on (default HIGH).
 Static scan limits: tenant-level settings (service keys, API Management, IP allowlists,
 CI/CD server config) are not in the zip -> flagged as "verify" where relevant.
 """
-import argparse, base64, binascii, csv, io, json, re, sys, zipfile
+import argparse, base64, binascii, csv, hashlib, html, io, json, re, sys, zipfile
 import xml.etree.ElementTree as ET
 from collections import Counter
 from dataclasses import dataclass, asdict
@@ -34,6 +37,9 @@ SEV = {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1, "INFO": 0}
 TARGET_DAYS = {"CRITICAL": 7, "HIGH": 14, "MEDIUM": 30, "LOW": 60, "INFO": 90}
 MAX_ENTRY = 25 * 1024 * 1024
 MAX_DEPTH = 3
+MAX_FILES = 20000
+MAX_TOTAL = 500 * 1024 * 1024
+MAX_RATIO = 200
 
 CATS = {
     "1": "1. Cross-Environment Connections (D,Q,P)",
@@ -49,7 +55,7 @@ RULE_CAT = {
     "API_TIER_3_OAUTH": "3", "API_TIER_UNDETERMINED": "3", "API_BASIC_AUTH": "3",
     "PIPELINE_SECURITY_BYPASS": "4", "PIPELINE_UNPINNED_VERSION": "4", "PIPELINE_OUTDATED": "4",
     "NON_STANDARD_PIPELINE": "4", "PIPELINE_NO_SECURITY_STAGE": "4", "NO_PIPELINE_DEFINITION": "4",
-    "PIPELINE_REFERENCE": "4",
+    "PIPELINE_REFERENCE": "4", "AUTH_HEADER_BUILT_IN_SCRIPT": "3",
 }
 
 REMEDY = ("Treat as EXPOSED: revoke/rotate immediately, remove the literal, and migrate to an approved "
@@ -82,6 +88,8 @@ ALLOW_SIGNAL = re.compile(r"(?i)allow[-_ ]?list|whitelist|x-forwarded-for|getRem
 ADDRESS_KEY = re.compile(r"(address|url|uri|host|server|endpoint|jdbc)", re.I)
 ALIAS_KEY = re.compile(r"(credentialname|alias|destination|locationid)", re.I)
 QUERY_LIKE = re.compile(r"^[\w.\-\[\]]+=[^&]*(?:&[\w.\-\[\]]+=[^&]*)*$")
+JDBC_SECRET = re.compile(r"(?i)(?<!&amp);(password|pwd|passwd)=([^;&\s\"'<>]+)")
+XML_SECRET_NAME = re.compile(r"(?i)(user)?(password|passwd|pwd|passphrase|secret|client[_\-]?secret|api[_\-]?key|(access|auth|bearer|id)?token)")
 HOSTLIKE = re.compile(r"^[\w.\-]+\.[a-z]{2,}(:\d+)?(/|$)", re.I)
 
 ENV_TOKENS = {
@@ -116,6 +124,9 @@ CODE_RULES = [
     ("BASE64_AS_PROTECTION", "MEDIUM",
      re.compile(r"(?i)(?:encodeBase64|Base64\S*\.(?:getEncoder|encode)|\.bytes\.encodeBase64)[^\n]*(?:pass|pwd|secret)|(?:pass|pwd|secret)[^\n]*(?:encodeBase64|getEncoder)"),
      "Base64 is encoding, not encryption."),
+    ("AUTH_HEADER_BUILT_IN_SCRIPT", "MEDIUM",
+     re.compile(r"(?i)[\"']Authorization[\"'][^\n]*[\"'](?:Basic|Bearer)\s"),
+     "Authorization header assembled in script. Prefer credential alias/OAuth2 on the channel; if unavoidable read from SecureStoreService and never log."),
     ("SECURE_STORE_USED", "INFO", re.compile(r"SecureStoreService|getUserCredential"),
      "Good: Secure Store used. Verify alias exists and is not logged."),
 ]
@@ -162,12 +173,14 @@ class Finding:
     context: str
     evidence: str
     fix: str
+    id: str = ""
 
 
 class Scanner:
     def __init__(self, show_secrets=False, declared_env=None, policy=None):
         self.findings, self._seen = [], set()
         self.show, self.files = show_secrets, 0
+        self.nfiles, self.total = 0, 0
         self.declared_env, self.policy = declared_env, policy or {}
         self.refs, self.pending, self.inventory = [], [], []
         self.signals, self.params, self.pipes = {}, {}, {}
@@ -176,14 +189,19 @@ class Scanner:
         v = str(v)
         if self.show:
             return v
-        return "****" if len(v) <= 6 else v[:2] + "*" * (len(v) - 4) + v[-2:]
+        return "****" if len(v) <= 8 else v[0] + "********" + v[-1]
 
     def add(self, sev, rule, file, line, ctx, ev, fix):
         key = (rule, file, line, ev)
         if key in self._seen:
             return
+        if rule == "API_KEY_IN_URL" and any(f.rule == "CREDENTIALS_IN_QUERY_STRING" and f.file == file and f.line == line for f in self.findings):
+            return
+        if rule == "CREDENTIALS_IN_QUERY_STRING":
+            self.findings = [f for f in self.findings if not (f.rule == "API_KEY_IN_URL" and f.file == file and f.line == line)]
         self._seen.add(key)
-        self.findings.append(Finding(sev, rule, CATS[RULE_CAT.get(rule, "2")], file, line, ctx, ev, fix))
+        fid = hashlib.sha1(f"{rule}|{file.split('!', 1)[-1]}|{line}|{ctx}|{ev}".encode()).hexdigest()[:16]
+        self.findings.append(Finding(sev, rule, CATS[RULE_CAT.get(rule, "2")], file, line, ctx, ev, fix, fid))
 
     # ---------- helpers ----------
     @staticmethod
@@ -268,6 +286,10 @@ class Scanner:
                 if self.classify(m.group(2)) == "hardcoded":
                     self.add("CRITICAL", "API_KEY_IN_URL", name, i, "", f"{m.group(1)}={self.mask(m.group(2))}",
                              "Secret in query string (also lands in logs/proxies). " + REMEDY)
+            for m in JDBC_SECRET.finditer(line):
+                if self.classify(m.group(2)) == "hardcoded":
+                    self.add("CRITICAL", "JDBC_PASSWORD_IN_URL", name, i, "", f"{m.group(1)}={self.mask(m.group(2))}",
+                             "Password inside connection string. " + REMEDY)
             for m in BASIC.finditer(line):
                 try:
                     pad = m.group(1) + "=" * (-len(m.group(1)) % 4)
@@ -309,6 +331,8 @@ class Scanner:
 
     # ---------- structured iFlow scan ----------
     def scan_iflw(self, name, data, root):
+        if self.has_entities(name, data):
+            return
         try:
             tree_root = ET.fromstring(data)
         except ET.ParseError as e:
@@ -335,6 +359,12 @@ class Scanner:
             val = v or ""
             if re.search(SECRET_WORDS, k, re.I) and not SAFE_SUFFIX.search(k):
                 self.judge_value(True, name, 0, ctx, k, val)
+                ph = val.strip()
+                if PLACEHOLDER.match(ph):  # resolve {{param}} -> parameters.prop value
+                    pk = ph[2:-2]
+                    pv = self.params.get(root, {}).get(pk, "")
+                    if not re.search(SECRET_WORDS, pk, re.I) and self.classify(pv) == "hardcoded":
+                        self.judge_value(False, name, 0, ctx, f"{ph} -> parameters.prop", pv)
             if "<row>" not in val:
                 qpart = val.split("?", 1)[1] if ("://" in val and "?" in val) else val
                 if self.scan_query(name, 0, ctx, qpart):
@@ -419,26 +449,68 @@ class Scanner:
                         k, _, v = ln.partition("=")
                         self.params.setdefault(root, {})[k.strip()] = v.strip()
         for info in infos:
-            path = f"{label}!{info.filename}"
-            ext = Path(info.filename).suffix.lower()
-            if ext in KEYFILE_EXT or KEYFILE_NAMES.search(info.filename):
-                self.add("HIGH", "KEY_OR_CREDENTIAL_FILE_IN_PACKAGE", path, 0, "", info.filename,
-                         "Key/keystore/credential file bundled in artifact. Move to CPI Keystore / Security Material; rotate if it was shared.")
+            if self.nfiles >= MAX_FILES or self.total >= MAX_TOTAL:
+                self.add("LOW", "SCAN_LIMIT_REACHED", label, 0, "", "file/size budget exhausted", "Remaining entries skipped.")
+                break
+            if info.compress_size and info.file_size > 1024 * 1024 and info.file_size / info.compress_size > MAX_RATIO:
+                self.add("LOW", "ZIP_BOMB_SKIPPED", f"{label}!{info.filename}", 0, "", f"compression ratio > {MAX_RATIO}",
+                         "Skipped suspicious entry.")
+                continue
             raw = zf.read(info)
-            if ext == ".zip" and depth < MAX_DEPTH:
-                self.scan_zip(path, raw, root, depth + 1)
-                continue
-            if b"\0" in raw[:2048]:
-                continue
-            self.files += 1
-            text = raw.decode("utf-8", errors="ignore")
-            if re.search(r"(^|/)Jenkinsfile", info.filename):
-                ext = ".groovy"
-            self.scan_text(path, text, ext, root)
-            if ext == ".iflw":
-                self.scan_iflw(path, raw, root)
-            if PIPELINE_FILE.search(info.filename):
-                self.scan_pipeline(path, text, root)
+            self.nfiles += 1
+            self.total += len(raw)
+            self.scan_entry(f"{label}!{info.filename}", info.filename, raw, root, depth)
+
+    def has_entities(self, name, data):
+        if b"<!ENTITY" in data:
+            self.add("MEDIUM", "XML_ENTITY_DECLARATION", name, 0, "", "DTD entity declaration found",
+                     "Possible XXE/entity-expansion payload. Structured checks skipped; review the file.")
+            return True
+        return False
+
+    def scan_entry(self, path, fname, raw, root, depth=0):
+        ext = Path(fname).suffix.lower()
+        if ext in KEYFILE_EXT or KEYFILE_NAMES.search(fname):
+            self.add("HIGH", "KEY_OR_CREDENTIAL_FILE_IN_PACKAGE", path, 0, "", fname,
+                     "Key/keystore/credential file bundled in artifact. Move to CPI Keystore / Security Material; rotate if it was shared.")
+        if ext == ".zip" and depth < MAX_DEPTH:
+            self.scan_zip(path, raw, root, depth + 1)
+            return
+        if b"\0" in raw[:2048]:
+            return
+        self.files += 1
+        text = raw.decode("utf-8", errors="ignore")
+        if re.search(r"(^|/)Jenkinsfile", fname):
+            ext = ".groovy"
+        self.scan_text(path, text, ext, root)
+        if ext == ".iflw":
+            self.scan_iflw(path, raw, root)
+        elif ext in XML_EXT:
+            self.scan_xml_secrets(path, raw)
+        if PIPELINE_FILE.search(fname):
+            self.scan_pipeline(path, text, root)
+
+    def scan_xml_secrets(self, name, data):
+        """Literal secrets in XSLT/XML/WSDL/mapping files: <Password>x</Password>, password="x", xsl:variable."""
+        if self.has_entities(name, data):
+            return
+        try:
+            tr = ET.fromstring(data)
+        except ET.ParseError:
+            return
+        for el in tr.iter():
+            ln = el.tag.rsplit("}", 1)[-1] if isinstance(el.tag, str) else ""
+            txt = (el.text or "").strip()
+            if ln and XML_SECRET_NAME.fullmatch(ln) and txt and not txt.startswith("<"):
+                self.judge_value(False, name, 0, f"xml <{ln}>", ln, txt)
+            for ak, av in el.attrib.items():
+                ak = ak.rsplit("}", 1)[-1]
+                if XML_SECRET_NAME.fullmatch(ak) and av.strip():
+                    self.judge_value(False, name, 0, f"xml @{ak}", ak, av)
+            nm, sel = el.attrib.get("name", ""), el.attrib.get("select", "").strip()
+            m = re.fullmatch(r"'([^']{3,})'", sel)
+            if nm and m and XML_SECRET_NAME.fullmatch(nm):
+                self.judge_value(False, name, 0, f"xsl variable '{nm}'", nm, m.group(1))
 
     # ---------- finalize per root zip ----------
     def finalize(self, root):
@@ -528,10 +600,37 @@ class Scanner:
 
     def scan_path(self, p):
         p = Path(p)
-        for t in ([p] if p.is_file() else sorted(p.rglob("*.zip"))):
+        if p.is_file() and p.suffix.lower() == ".zip":
+            targets = [p]
+        elif p.is_dir() and any(p.rglob("*.zip")):
+            targets = sorted(p.rglob("*.zip"))
+        else:
+            return self.scan_loose(p)
+        for t in targets:
             self.scan_zip(t.name, t.read_bytes())
             self.finalize(t.name)
 
+    def scan_loose(self, p):
+        """Extracted iFlow folder or a single file (.iflw, .groovy, parameters.prop ...)."""
+        root = p.name or str(p)
+        files = [p] if p.is_file() else sorted(f for f in p.rglob("*") if f.is_file() and ".git" not in f.parts)
+        base = p.parent if p.is_file() else p
+        for f in files:
+            if f.name.lower() == "parameters.prop":
+                for ln in f.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if "=" in ln and not ln.lstrip().startswith("#"):
+                        k, _, v = ln.partition("=")
+                        self.params.setdefault(root, {})[k.strip()] = v.strip()
+        for f in files:
+            if f.stat().st_size > MAX_ENTRY or self.nfiles >= MAX_FILES:
+                continue
+            rel = f.relative_to(base).as_posix()
+            self.nfiles += 1
+            self.scan_entry(f"{root}/{rel}" if p.is_dir() else root, rel, f.read_bytes(), root)
+        self.finalize(root)
+
+    def apply_filters(self, ignore, baseline):
+        self.findings = [f for f in self.findings if f.rule not in ignore and f.id not in baseline]
 
 # ---------- reporting ----------
 def cat_status(fs):
@@ -543,11 +642,11 @@ def cat_status(fs):
     return "NO ISSUES FOUND (static scan)"
 
 
-def report(sc, verbose):
+def report(sc, verbose, min_sev="LOW"):
     fs = sorted(sc.findings, key=lambda f: (f.category, -SEV[f.severity], f.file, f.line))
     cur = None
     for f in fs:
-        if f.severity == "INFO" and not verbose:
+        if SEV[f.severity] < (0 if verbose else SEV[min_sev]):
             continue
         if f.category != cur:
             cur = f.category
@@ -581,6 +680,39 @@ def write_assessment(sc, path, owner):
                             f"{f.context} {f.evidence}".strip(), f.fix, owner, due.isoformat()])
 
 
+def write_html(sc, path):
+    esc = html.escape
+    col = {"CRITICAL": "#b00020", "HIGH": "#d9480f", "MEDIUM": "#b08900", "LOW": "#1c7ed6", "INFO": "#6c757d"}
+    fs = sorted([f for f in sc.findings if f.severity != "INFO"], key=lambda f: (-SEV[f.severity], f.category, f.file))
+    summ = "".join("<tr><td>%s</td><td>%s</td><td>%d</td></tr>" % (
+        esc(nm), esc(cat_status([f for f in sc.findings if f.category == nm])), sum(1 for f in fs if f.category == nm))
+        for nm in CATS.values())
+    rows = "".join("<tr><td><b style='color:%s'>%s</b></td><td>%s</td><td>%s</td><td>%s</td><td>%s<br><code>%s</code></td><td>%s</td></tr>" % (
+        col[f.severity], f.severity, esc(f.category), esc(f.rule), esc(f.file + (":%d" % f.line if f.line else "")),
+        esc(f.context), esc(f.evidence), esc(f.fix)) for f in fs)
+    css = ("body{font:14px system-ui;margin:24px;color-scheme:light dark}table{border-collapse:collapse;width:100%;margin-bottom:24px}"
+           "td,th{border:1px solid #8885;padding:6px 8px;vertical-align:top;text-align:left}code{word-break:break-all}")
+    doc = ("<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+           "<title>CPI iFlow security scan</title><style>@@CSS@@</style></head><body><h1>CPI iFlow security scan</h1>"
+           "<p>Files scanned: @@FILES@@ | @@DATE@@</p><h2>Summary</h2><table><tr><th>Category</th><th>Status</th><th>Findings</th></tr>@@SUMM@@</table>"
+           "<h2>Findings</h2><table><tr><th>Sev</th><th>Category</th><th>Rule</th><th>Location</th><th>Detail</th><th>Fix</th></tr>@@ROWS@@</table></body></html>")
+    for k, v in (("@@CSS@@", css), ("@@FILES@@", str(sc.files)), ("@@DATE@@", date.today().isoformat()), ("@@SUMM@@", summ), ("@@ROWS@@", rows)):
+        doc = doc.replace(k, v)
+    Path(path).write_text(doc, encoding="utf-8")
+
+
+def write_sarif(sc, path):
+    lvl = {"CRITICAL": "error", "HIGH": "error", "MEDIUM": "warning", "LOW": "note", "INFO": "note"}
+    fs = [f for f in sc.findings if f.severity != "INFO"]
+    doc = {"version": "2.1.0", "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+           "runs": [{"tool": {"driver": {"name": "cpi_password_scanner", "rules": [{"id": r} for r in sorted({f.rule for f in fs})]}},
+                     "results": [{"ruleId": f.rule, "level": lvl[f.severity], "message": {"text": f"{f.evidence} - {f.fix}"},
+                                  "partialFingerprints": {"id": f.id},
+                                  "locations": [{"physicalLocation": {"artifactLocation": {"uri": f.file},
+                                                                      "region": {"startLine": max(f.line, 1)}}}]} for f in fs]}]}
+    Path(path).write_text(json.dumps(doc, indent=1), encoding="utf-8")
+
+
 def main():
     ap = argparse.ArgumentParser(description="SAP CPI iFlow security scanner")
     ap.add_argument("paths", nargs="+")
@@ -593,6 +725,11 @@ def main():
     ap.add_argument("--verbose", action="store_true", help="include INFO findings")
     ap.add_argument("--show-secrets", action="store_true", help="do not mask values")
     ap.add_argument("--fail-on", default="HIGH", choices=list(SEV))
+    ap.add_argument("--min-severity", default="LOW", choices=list(SEV), help="console display threshold")
+    ap.add_argument("--html"), ap.add_argument("--sarif")
+    ap.add_argument("--ignore-rules", default="", help="comma-separated rule names to suppress")
+    ap.add_argument("--baseline", help="JSON of finding ids to suppress (accepted risk / known false positives)")
+    ap.add_argument("--write-baseline", help="write ids of current findings to this file")
     a = ap.parse_args()
 
     policy = json.loads(Path(a.policy).read_text(encoding="utf-8")) if a.policy else {}
@@ -601,7 +738,12 @@ def main():
         if not Path(p).exists():
             sys.exit(f"Not found: {p}")
         sc.scan_path(p)
-    counts = report(sc, a.verbose)
+    ignore = {r.strip() for r in a.ignore_rules.split(",") if r.strip()}
+    baseline = set(json.loads(Path(a.baseline).read_text(encoding="utf-8"))) if a.baseline else set()
+    if a.write_baseline:
+        Path(a.write_baseline).write_text(json.dumps(sorted({f.id for f in sc.findings if f.severity != "INFO"}), indent=1), encoding="utf-8")
+    sc.apply_filters(ignore, baseline)
+    counts = report(sc, a.verbose, a.min_severity)
 
     rows = [asdict(f) for f in sorted(sc.findings, key=lambda f: -SEV[f.severity])]
     if a.json:
@@ -619,6 +761,10 @@ def main():
             w.writerows(sc.inventory)
     if a.assessment:
         write_assessment(sc, a.assessment, a.owner)
+    if a.html:
+        write_html(sc, a.html)
+    if a.sarif:
+        write_sarif(sc, a.sarif)
     sys.exit(2 if any(counts[s] for s in SEV if SEV[s] >= SEV[a.fail_on]) else 0)
 
 
