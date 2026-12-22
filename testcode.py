@@ -1,3 +1,28 @@
+
+
+
+from apps.cpiscan.services import run_scan   # use your dotted path
+
+if bit_bucket_call_status == 200:
+    logger.debug("File Downloaded")
+    response_content = response.content
+
+    # security scan of the downloaded iFlow zip
+    try:
+        scan = run_scan(
+            name=f"{iflow_id}.zip",        # your iFlow / artifact id variable
+            data=response_content,         # raw zip bytes
+            env=environment,               # "dev" | "qa" | "prod"
+            iflow_id=iflow_id,             # optional: omit to read it from the zip manifest
+        )
+        logger.debug("CPI scan %s: %s %s", scan.pk, scan.worst, scan.counts)
+    except Exception:
+        logger.exception("cpiscan failed")  # a scan failure must not break your existing flow
+
+    z = zipfile.ZipFile(io.BytesIO(response_content))
+    # ... your existing code continues unchanged
+
+
 #!/usr/bin/env python3
 """
 cpi_password_scanner.py - SAP CPI iFlow security scanner (static, offline).
